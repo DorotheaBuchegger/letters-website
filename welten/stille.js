@@ -12,7 +12,7 @@
   let stillness = 0;       // 0 = restless, 1 = fully still
   let stillTotal = 0;      // seconds the visitor has been still
   let last = performance.now();
-  let sendClock = 0, merged = false;
+  let sendClock = 0, merged = false, tickDt = 1 / 60;
 
   /* ---------- I. two heartbeats find each other ---------- */
   const pair = document.querySelector(".pair");
@@ -40,15 +40,38 @@
   // when dorothea begins and ends each line (seconds into the recording, measured in the recordings themselves):
   // each line is typed, like on a typewriter, while she speaks it
   const LINE_AT = [
-    [[.18, 2.37], [4.36, 7.32], [9.32, 13.96], [14.44, 17.32]],   // und mein herz … · als schlug … · dieser eine … · und eine ahnung von dir
-    [[.18, 3.38], [3.41, 5.35], [7.62, 11.24]],                   // 01
-    [[.18, 5.44], [6.66, 10.17]],                                 // 02
-    [[.18, 1.38], [2.40, 8.50]],                                  // 03
-    [[.18, 4.46], [4.85, 6.23], [7.98, 11.21]],                   // 04
-    [[.18, 1.30], [2.37, 7.31], [9.31, 11.66], [13.49, 18.29]],   // 05
-    [[.18, 2.90], [4.39, 6.60]],                                  // 06
-    [[.18, 4.86], [6.22, 9.45]],                                  // 07
+    [[0.18, 2.36], [4.36, 7.32], [9.31, 13.94], [14.43, 17.31]],   // eröffnung
+    [[0.17, 3.11], [3.11, 5.34], [7.62, 11.24]],   // 01
+    [[0.18, 4.36], [4.36, 10.17]],   // 02
+    [[0.17, 3.11], [5.12, 8.5]],   // 03
+    [[0.18, 3.3], [4.09, 6.22], [7.97, 11.25]],   // 04
+    [[0.18, 1.3], [2.37, 7.32], [9.31, 11.66], [13.46, 18.28]],   // 05
+    [[0.18, 2.75], [4.38, 6.68]],   // 06
+    [[0.18, 4.86], [6.22, 9.44]],   // 07
   ];
+  // phrase by phrase, as dorothea speaks: [letters typed once the phrase is done, from second, to second].
+  // phrases and pauses as christian marked them; times from the recordings (speaking stretches, 10 ms steps).
+  // within a phrase the letters run evenly; in a pause nothing is typed.
+  const WORDS = [
+    [[[27,0.18,2.36]],[[51,4.36,7.32]],[[12,9.31,10.18],[23,10.96,11.69],[40,12.56,13.94]],[[4,14.43,15.0],[24,15.93,17.31]]],   // eröffnung
+    [[[16,0.17,1.03],[42,1.62,3.11]],[[39,3.11,5.34]],[[36,7.62,9.67],[49,10.41,11.24]]],   // 01
+    [[[18,0.18,0.99],[61,1.65,4.36]],[[17,4.36,5.43],[27,6.66,7.41],[39,9.21,10.17]]],   // 02
+    [[[14,0.17,1.38],[25,2.4,3.11]],[[22,5.12,6.73],[39,7.35,8.5]]],   // 03
+    [[[24,0.18,1.51],[43,2.17,3.3]],[[28,4.09,6.22]],[[19,7.97,9.21],[33,10.38,11.25]]],   // 04
+    [[[16,0.18,1.3]],[[3,2.37,2.9],[8,3.39,3.88],[39,5.42,7.32]],[[25,9.31,11.66]],[[16,13.46,14.26],[36,16.22,18.28]]],   // 05
+    [[[48,0.18,2.75]],[[14,4.38,5.36],[21,6.14,6.68]]],   // 06
+    [[[5,0.18,0.69],[47,1.8,4.86]],[[45,6.22,9.44]]],   // 07
+  ];
+  // how far a line is typed at time t (0 … 1)
+  const spokenShare = (l, words, t) => {
+    const len = (l._full ?? l.textContent).length;
+    let k = 0, from = 0;
+    for (const [to, s, e] of words) {
+      if (t >= e) k = to; else if (t > s) { k = from + (to - from) * (t - s) / (e - s); break; } else break;
+      from = to;
+    }
+    return len ? k / len : 1;
+  };
   // typewriter: the typed part shows, the rest keeps its place invisibly (so nothing jumps while it types)
   const typeTo = (l, f) => {
     if (l._full == null) {
@@ -59,8 +82,12 @@
     const k = Math.round(l._full.length * clamp(f));
     if (l._k === k) return;
     const prevK = l._k || 0;
-    // one key strike per new letter (not for spaces, not when a whole line appears at once)
-    if (k > (l._k || 0) && k - (l._k || 0) < 4 && l._full[k - 1].trim()) kosmos.send({ tipp: 1 });
+    // one key strike per new letter, also when a slow frame typed several at once (spread over that frame);
+    // not for spaces, not when a whole line appears at once
+    if (k > prevK && k - prevK <= 10) {
+      const n = [...l._full.slice(prevK, k)].filter(ch => ch.trim()).length;
+      if (n) kosmos.send({ tipp: n, span: Math.min(.1, tickDt) });
+    }
     l._k = k; l._a.textContent = l._full.slice(0, k); l._b.textContent = l._full.slice(k);
     l.classList.add("on", "typed");
     l.classList.toggle("typing", k > 0 && k < l._full.length);
@@ -70,20 +97,28 @@
   let speaking = null;           // { id, el, lines, at, t0 }
   const speak = (n, el, lines) => {
     speaking?.lines.forEach(l => { l._ret = 1; typeTo(l, 1); });   // an interrupted letter keeps its whole text, silently
-    speaking = { id: "stille-" + n, el, lines, at: LINE_AT[n], t0: performance.now() + 250 };
+    // the text waits for the voice to really sound (the shell tells us); without sound it begins on its own after a moment
+    speaking = { id: "stille-" + n, el, lines, at: LINE_AT[n], words: WORDS[n], t0: performance.now() + (kosmos.inside ? 6000 : 250), heard: false };
     kosmos.send({ voice: speaking.id });
   };
   // the shell says when the sound really starts (after loading): the text follows that moment
   addEventListener("message", e => {
     const d = e.data;
-    if (d && d.kosmos && d.voiceStart && speaking && d.voiceStart === speaking.id) speaking.t0 = performance.now();
+    // the moment the sound leaves the speakers: now, plus what the audio device still holds back
+    if (d && d.kosmos && d.voiceStart && speaking && d.voiceStart === speaking.id) { speaking.t0 = performance.now() + 1000 * (+d.lat || 0); speaking.heard = true; }
   });
+  // how much of brief 1 is on screen (0 … 1)
+  const shownOf1 = () => { const f = letters[0].getBoundingClientRect(); return clamp((Math.min(f.bottom, innerHeight) - Math.max(f.top, 0)) / Math.min(f.height, innerHeight)); };
   const follow = now => {
     if (!speaking) return;
     const t = (now - speaking.t0) / 1000;
-    speaking.lines.forEach((l, i) => { const [a, b] = speaking.at[i] || [0, 1]; if (t >= a) typeTo(l, (t - a) / (b - a)); });
+    speaking.lines.forEach((l, i) => {
+      const [a, b] = speaking.at[i] || [0, 1], segs = speaking.words?.[i];
+      if (t >= a) typeTo(l, segs ? spokenShare(l, segs, t) : (t - a) / (b - a));
+    });
     const r = speaking.el.getBoundingClientRect();
-    if (r.bottom < innerHeight * .1 || r.top > innerHeight * .9) {
+    // the opening gives way as soon as brief 1 is at least 76 % on screen
+    if (r.bottom < innerHeight * .1 || r.top > innerHeight * .9 || (speaking.el === opening && shownOf1() >= .76)) {
       // the letter has left the screen: the voice fades, its words stay
       kosmos.send({ voice: null });
       speaking.lines.forEach(l => { l._ret = 1; typeTo(l, 1); });
@@ -94,6 +129,9 @@
     const r = el.getBoundingClientRect();
     return r.top < innerHeight * .8 && r.bottom > innerHeight * .15;
   };
+
+  // the sign to scroll on waits until the opening is complete and no letter is being read
+  kosmos.scrollReady = () => name.classList.contains("on") && !speaking && hint.style.opacity === "0";
 
   const sec = document.querySelector(".sec");
   const fmt = s => {
@@ -115,9 +153,9 @@
   ["pointerdown", "keydown", "touchend"].forEach(e => addEventListener(e, () => kosmos.send({ heart: heartOn }), { once: true, passive: true }));
 
   const frame = now => {
-    const dt = Math.min(.1, (now - last) / 1000); last = now;
-    const still = idle() > 1.2;
-    stillness = clamp(stillness + (still ? dt / 7 : -dt / 2.5));
+    const dt = Math.min(.1, (now - last) / 1000); last = now; tickDt = dt;
+    const still = idle() > .6;
+    stillness = clamp(stillness + (still ? dt / 4 : -dt / 2.5));
     // in the cosmos: the music is only audible in stillness
     sendClock += dt;
     if (sendClock > .12) { sendClock = 0; kosmos.send({ level: Math.pow(stillness, 1.4) }); }
@@ -137,17 +175,18 @@
     meetT = still ? meetT + dt : Math.max(0, meetT - dt * .9);    // moving apart again happens slowly
     const ss = x => { x = clamp(x); return x * x * (3 - 2 * x); };
     const T = meetT;
-    let mB = T < 7 ? .5 * ss(T / 7) : T < 19 ? .5 : .5 + .5 * ss((T - 19) / 7);
+    const eo = x => { x = clamp(x); return 1 - (1 - x) * (1 - x) * (1 - x); };   // starts moving at once, settles softly
+    let mB = T < 4 ? .5 * eo(T / 4) : T < 16 ? .5 : .5 + .5 * ss((T - 16) / 7);
     // it is always "ich" who steps away
-    let mA = T < 7 ? .5 * ss(T / 7)
-           : T < 10 ? .5                                  // innehalten
-           : T < 14 ? .5 - .35 * ss((T - 10) / 4)        // ich geht langsam ein stück zurück
-           : T < 16 ? .15                                 // innehalten
-           : T < 19 ? .15 + .35 * ss((T - 16) / 3)       // und kommt wieder heran
-           : .5 + .5 * ss((T - 19) / 7);                  // dann kommen sie zusammen
+    let mA = T < 4 ? .5 * eo(T / 4)
+           : T < 7 ? .5                                   // innehalten
+           : T < 11 ? .5 - .35 * ss((T - 7) / 4)         // ich geht langsam ein stück zurück
+           : T < 13 ? .15                                 // innehalten
+           : T < 16 ? .15 + .35 * ss((T - 13) / 3)       // und kommt wieder heran
+           : .5 + .5 * ss((T - 16) / 7);                  // dann kommen sie zusammen
     meet = Math.min(mA, mB);
-    if (T >= 26 && !foundAt) foundAt = now;
-    if (T < 12) foundAt = 0;
+    if (T >= 23 && !foundAt) foundAt = now;
+    if (T < 9) foundAt = 0;
     // before the first meeting everything stays on one horizontal line. only once they have met do they
     // take the space a little, like two people: close · a pause · one withdraws · searching · forgiving · together
     let ax, ay, bx, by;
@@ -192,9 +231,9 @@
     hint.style.opacity = stillness > .97 || name.classList.contains("on") || scrollY > innerHeight * .25 ? 0 : 1;
 
     // while the two are still finding each other, dorothea begins: the first lines are typed with her voice
-    if (meetT >= 8 && stillness > .8 && shown === 0 && speaking?.el !== opening) {
+    if (meetT >= 3 && stillness > .5 && shown === 0 && !speaking && inView(opening) && shownOf1() < .76) {   // only while it is on screen and no letter speaks
       lineClock += dt;
-      if (lineClock > .6) { speak(0, opening, firstLines); lineClock = 0; }
+      if (lineClock > .2) { speak(0, opening, firstLines); lineClock = 0; }
     }
     follow(now);
     shown = firstLines.filter(l => l._full != null && l._k === l._full.length).length;   // lines fully typed
@@ -209,11 +248,12 @@
     let due = null;
     for (const b of letters) {
       const r = b.getBoundingClientRect();
-      if (r.top < innerHeight * .5 && r.bottom > 0) due = b;      // the lowest letter above the middle wins
+      if (r.top < innerHeight * .62 && r.bottom > 0) due = b;      // the lowest letter above the middle wins
     }
-    if (due && speaking?.el !== due && due.querySelector(".s:not(.on)") && idle() > .5)
+    // a letter that is still being read is never cut off: the next one waits until it has finished or left the screen
+    if (due && speaking?.el !== due && (!speaking || speaking.el === opening || (now - speaking.t0) / 1000 > speaking.at.at(-1)[1]) && due.querySelector(".s:not(.on)") && idle() > .3)
       speak(letters.indexOf(due) + 1, due, [...due.querySelectorAll(".s")]);
-    // pictures between the letters simply appear when you pause
+    // pictures and the film between the letters are always visible (class "on" in the html); this only catches anything left
     if (still) {
       blockClock += dt;
       if (blockClock > 1) {

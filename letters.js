@@ -19,7 +19,8 @@
     if (!ctx) return;
     const now = ctx.currentTime;
     STEMS.forEach(s => gains[s]?.gain.setTargetAtTime(worldMix[s] ?? 0, now, .6));   // loops may still be loading
-    master.gain.setTargetAtTime(on && !duck ? level : 0, now, duck ? .15 : .5);
+    // switching the sound off (also leaving nähe) fades slowly, over about 4 seconds
+    master.gain.setTargetAtTime(on && !duck ? level : 0, now, duck ? .15 : on ? .5 : 1.3);
     sparkBus.gain.setTargetAtTime(on ? (duck ? .35 : 1) : 0, now, .3);
     if (scrub) scrub.out.gain.setTargetAtTime(on && here === "naehe" ? SCRUB_LEVEL * (duck ? .35 : 1) : 0, now, .3);
   };
@@ -170,14 +171,12 @@
     return heart;
   };
   let heartPage = false;          // what the stille page itself asks for (opening in view or not)
-  const setHeart = v => {
-    if (v === heartWant) return;
-    heartWant = v;
-    if (!v && !heart) return;
+  let heartAway = false;          // from the first letter on the heartbeat is gone, until stille is opened again
+  const HEART_AWAY = 14;          // seconds: the slow fade when letter 1 begins
+  const fadeHeart = (to, dur) => {
     const h = heartCtx(), now = h.c.currentTime;
-    if (v) h.c.resume();
     // a soft s-shaped fade (slow start, slow end) instead of a straight line
-    const from = h.g.gain.value, to = v ? HEART_LEVEL : 0, dur = v ? HEART_IN : HEART_OUT;
+    const from = h.g.gain.value;
     const curve = new Float32Array(64).map((_, i) => from + (to - from) * (1 - Math.cos(Math.PI * i / 63)) / 2);
     // clear everything planned, also a fade still running (safari refuses a new curve on top of a running one,
     // and the heartbeat would then simply stay on)
@@ -185,6 +184,14 @@
     try { h.g.gain.setValueAtTime(from, now); h.g.gain.setValueCurveAtTime(curve, now + .01, dur); }
     catch { try { h.g.gain.cancelScheduledValues(0); h.g.gain.setValueAtTime(from, now); h.g.gain.linearRampToValueAtTime(to, now + dur); } catch { h.g.gain.value = to; } }
   };
+  const setHeart = v => {
+    if (v === heartWant) return;
+    heartWant = v;
+    if (!v && !heart) return;
+    if (v) heartCtx().c.resume();
+    fadeHeart(v && !heartAway ? HEART_LEVEL : 0, v ? HEART_IN : HEART_OUT);
+  };
+  const heartGoes = () => { if (heartAway || !heart) return; heartAway = true; fadeHeart(0, HEART_AWAY); };
 
   /* ---------- stille: dorothea reads the letters ----------
      the page sends { voice: "stille-3" } when a letter starts to appear, { voice: null } when it leaves the screen.
@@ -217,15 +224,51 @@
     const now = h.c.currentTime;
     g.gain.setValueAtTime(0, now); g.gain.linearRampToValueAtTime(VOICE_LEVEL, now + .08);
     s.start(now); me.src = s; me.g = g;
-    frame.contentWindow?.postMessage({ kosmos: 1, voiceStart: id }, "*");
+    frame.contentWindow?.postMessage({ kosmos: 1, voiceStart: id, lat: (h.c.outputLatency || h.c.baseLatency || 0) }, "*");
     s.onended = () => { if (voice === me) { voice = null; duckHeart(false); } };
     duckHeart(true);
+  };
+
+  /* ---------- stille: a piano loop for each letter ----------
+     piano-1 … 7 (letters 2, 4 and 6 run backwards, cut beforehand). it starts with the letter's voice and keeps
+     looping under it, fading in softly over 2.5 s; when the next letter begins, the old loop sounds on and fades out over 5 s while the new one
+     starts. leaving stille fades it out the same way. it plays in the heartbeat's context, like the voice. */
+  const PIANO_LEVEL = .8, PIANO_OUT = 5, PIANO_IN = 2.5;   // each letter's piano fades in softly over 2.5 s
+  const pianoBufs = {};
+  let piano = null;
+  const stopPiano = (out = PIANO_OUT) => {
+    const p = piano; if (!p) return;
+    piano = null;
+    if (!p.g) return;                                 // still loading: it never starts
+    const now = heart.c.currentTime;
+    hold(p.g.gain, now); p.g.gain.setValueAtTime(p.g.gain.value, now); p.g.gain.linearRampToValueAtTime(0, now + out);
+    setTimeout(() => { try { p.src.stop(); } catch {} }, out * 1000 + 300);
+  };
+  const playPiano = async n => {
+    if (piano?.n === n) return;
+    stopPiano();
+    const h = heartCtx(); h.c.resume();
+    const me = { n }; piano = me;
+    let buf;
+    try { buf = await (pianoBufs[n] ||= fetch(`audio/piano-${n}.m4a?v=20261202a`).then(r => r.arrayBuffer()).then(b => h.c.decodeAudioData(b))); }
+    catch { if (piano === me) piano = null; return; }
+    if (piano !== me) return;
+    const src = h.c.createBufferSource(); src.buffer = buf; src.loop = true;
+    const g = h.c.createGain(); g.gain.value = 0; src.connect(g); g.connect(h.c.destination);
+    const now = h.c.currentTime;
+    // soft fade-in over PIANO_IN s: smoothstep curve (slow start, gentle arrival), built from short linear steps
+    g.gain.setValueAtTime(0, now);
+    for (let i = 1; i <= 12; i++) { const x = i / 12; g.gain.linearRampToValueAtTime(PIANO_LEVEL * x * x * (3 - 2 * x), now + PIANO_IN * x); }
+    src.start(now); me.src = src; me.g = g;
   };
 
   /* typewriter: each letter typed on the stille page strikes one key (splice typewriter keystrokes, cut into
      20 single strikes, one every 0.15 s in tipp.m4a). quiet, slightly varied, never twice the same in a row.
      at the end of a line the carriage return sounds (zeile.m4a) */
   const TIPP_LEVEL = .16, TIPP_N = 20, TIPP_SLOT = .15, ZEILE_LEVEL = .2;
+  // where the strike really sits in each slot (measured in tipp.m4a), so the sound comes with the letter, not after it.
+  // slot 18 strikes too late and too softly-cut: it is left out
+  const TIPP_ON = [0, 0, 0, .029, 0, 0, .037, 0, 0, .041, 0, .002, 0, 0, 0, 0, 0, 0, null, 0];
   let tippBuf = null, tippLast = -1, zeileBuf = null;
   const zeile = () => {
     if (!heart || heartWant !== 1 && !voice) return;
@@ -236,18 +279,21 @@
       s.buffer = buf; g.gain.value = ZEILE_LEVEL; s.connect(g); g.connect(c.destination); s.start();
     });
   };
-  const tipp = () => {
+  const tipp = (n = 1, span = 0) => {
     if (!heart || heartWant !== 1 && !voice) return;
     const c = heart.c;
     if (!tippBuf) { tippBuf = fetch("audio/tipp.m4a?v=20261126b").then(r => r.arrayBuffer()).then(b => c.decodeAudioData(b)).catch(() => null); return; }
     tippBuf.then(buf => {
       if (!buf) return;
-      let i; do i = Math.floor(Math.random() * TIPP_N); while (i === tippLast); tippLast = i;
-      const s = c.createBufferSource(), g = c.createGain();
-      s.buffer = buf; s.playbackRate.value = .95 + Math.random() * .1;
-      g.gain.value = TIPP_LEVEL * (.6 + Math.random() * .4);
-      s.connect(g); g.connect(c.destination);
-      s.start(c.currentTime, i * TIPP_SLOT, .12);
+      // several letters in one frame: their strikes are spread over that frame, so each letter keeps its own sound
+      for (let j = 0; j < Math.min(n, 10); j++) {
+        let i; do i = Math.floor(Math.random() * TIPP_N); while (i === tippLast || TIPP_ON[i] == null); tippLast = i;
+        const s = c.createBufferSource(), g = c.createGain();
+        s.buffer = buf; s.playbackRate.value = .95 + Math.random() * .1;
+        g.gain.value = TIPP_LEVEL * (.6 + Math.random() * .4);
+        s.connect(g); g.connect(c.destination);
+        s.start(c.currentTime + j * span / n, i * TIPP_SLOT + TIPP_ON[i], Math.min(.12, TIPP_SLOT - .003 - TIPP_ON[i]));
+      }
     });
   };
 
@@ -259,6 +305,7 @@
     if (!ctx) {
       loading = true; tonBtn.textContent = "ton: lädt …";
       ctx = new (window.AudioContext || window.webkitAudioContext)();
+      ctx.resume().catch(() => {});      // still inside the tap: phones allow the sound only now
       master = ctx.createGain(); master.gain.value = 0; master.connect(ctx.destination);
       sparkBus = ctx.createGain(); sparkBus.gain.value = 0; sparkBus.connect(ctx.destination);
       noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
@@ -301,21 +348,27 @@
   requestAnimationFrame(meter);
 
   /* ---------- worlds talk to the shell ---------- */
-  const frame = document.getElementById("world");
+  let frame = document.getElementById("world");
   const tellWorld = () => frame.contentWindow?.postMessage({ kosmos: 1, ton: on }, "*");
   addEventListener("message", e => {
     const d = e.data; if (!d || !d.kosmos || e.source !== frame.contentWindow) return;
+    // the page being left keeps talking until the next one has loaded (on a slow line that takes a moment):
+    // its messages (stille's quiet level, its voice, its heartbeat …) must not reach the new page
+    if (d.page && d.page !== current?.file) return;
     if (d.mix) worldMix = { ...worldMix, ...d.mix };
     if ("duck" in d) duck = !!d.duck;
-    if ("level" in d) level = Math.max(0, Math.min(1, +d.level));
+    if ("level" in d && current?.heart) level = Math.max(0, Math.min(1, +d.level));
     if (d.startTon && !on && current?.ton && panel.hidden) startTon();   // only nähe may switch the sound on
     if (d.hello) tellWorld();
     if (d.spark) spark(d.spark);
     if (d.scrub && on && here === "naehe") onScrub(d.scrub);
     if ("heart" in d && current?.heart) { heartPage = !!d.heart; if (panel.hidden) setHeart(heartPage ? 1 : 0); }
-    if (d.tipp && current?.heart && panel.hidden) tipp();
+    if (d.tipp && current?.heart && panel.hidden) tipp(+d.tipp || 1, +d.span || 0);
     if (d.zeile && current?.heart && panel.hidden) zeile();
-    if ("voice" in d && current?.heart) { if (/^stille-\d$/.test(d.voice) && panel.hidden) playVoice(d.voice); else stopVoice(); }
+    if ("voice" in d && current?.heart) {
+      if (/^stille-\d$/.test(d.voice) && panel.hidden) { playVoice(d.voice); const n = +d.voice.slice(7); if (n >= 1) { playPiano(n); heartGoes(); } }
+      else stopVoice();                               // the letter left the screen: the voice fades, its piano keeps looping
+    }
     applyMix();
   });
 
@@ -329,7 +382,7 @@
     const t = document.createElement("a");
     t.href = `#${w.id}`; t.className = "tab"; t.dataset.id = w.id; t.textContent = w.name;
     // nähe always has its sound: start it right in the click, so phones allow it
-    if (w.ton) t.addEventListener("click", () => { if (!on) startTon(); });
+    if (w.ton) t.addEventListener("click", () => { if (ctx) ctx.resume(); if (!on) startTon(); });
     if (w.heart) t.addEventListener("click", () => heartCtx().c.resume());
     // the tab you are already on: no hash change happens, so start the page again ourselves
     t.addEventListener("click", () => { if ((location.hash.slice(1) || "home") === w.id && panel.hidden) open(w, true); });
@@ -347,20 +400,37 @@
   /* ---------- routing: #home #naehe #stille load a page; #stueck … open the info sheet ---------- */
   let current = null, parked = false;     // parked: the page was put away while über / journal / kontakt is open
   // every visit to a tab starts its page fresh, with its own sound rules — whatever was open before
+  /* leaving a page: it is not cut off. the old page stays a few seconds, invisible and untouchable, while its own
+     sound fades out (home: voices, music); a fresh frame takes its place right away. */
+  const LEAVE = 4000;
+  const retire = () => {
+    const old = frame, src = old.getAttribute("src");
+    if (!src || src === "about:blank") return;
+    const next = old.cloneNode(false);
+    next.removeAttribute("src"); next.style.opacity = 0;
+    next.addEventListener("load", onLoad);
+    old.removeAttribute("id"); old.setAttribute("aria-hidden", "true"); old.tabIndex = -1;
+    old.style.cssText += ";visibility:hidden;pointer-events:none";
+    old.before(next); frame = next;
+    try { old.contentWindow?.postMessage({ kosmos: 1, leave: LEAVE }, "*"); } catch {}
+    setTimeout(() => old.remove(), LEAVE + 500);
+  };
   const open = (w, force) => {
     if (current === w && !force && !parked) return;
     current = w; parked = false; here = w.id; worldMix = w.mix; duck = false; level = 1;
+    retire();
     frame.style.transition = "none"; frame.style.opacity = 0;
-    frame.src = `welten/${w.file}.html?v=20261127z`;
+    frame.src = `welten/${w.file}.html?v=20261202a`;
     tabs.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t.dataset.id === w.id));
     document.title = w.id === "home" ? "letters — eine ahnung von dir" : `letters — ${w.name}`;
     spark("kratzen");
     // sound is on by itself only in nähe; every other page starts silent
     if (w.ton) startTon(); else if (on || want) stopTon();
     // a voice never outlives its page, also when the same tab is tapped again and stille starts over
-    stopVoice(1);
+    stopVoice(3.5); stopPiano();
     // the heartbeat belongs to stille only: arriving starts its slow fade-in, leaving fades it out
-    if (w.heart) { heartPage = true; setHeart(1); } else setHeart(0);
+    // arriving in stille (also tapping it again) brings the heartbeat back; letter 1 will let it go again
+    if (w.heart) { const back = heartAway; heartAway = false; heartPage = true; if (back) heartWant = -1; setHeart(1); } else setHeart(0);
   };
   // arriving straight on nähe: browsers only allow sound after a first tap or key, so start it then
   const firstTouch = () => {
@@ -385,8 +455,8 @@
       panel.dataset.group = group;
       // über / journal / kontakt are quiet: the page underneath is put away (its films, voices and music stop),
       // the background sound, heartbeat and voice fade out. going back starts that page fresh
-      setHeart(0); stopVoice(); if (on || want) stopTon();
-      if (!parked) { parked = true; frame.src = "about:blank"; }
+      setHeart(0); stopVoice(3.5); stopPiano(); if (on || want) stopTon();
+      if (!parked) { parked = true; retire(); }
       panel.querySelectorAll(".sheet").forEach(s => s.hidden = s.dataset.group !== group);
       requestAnimationFrame(() => {
         if (id === group) panel.scrollTop = 0;
@@ -400,13 +470,14 @@
     showTab();
     applyMix();
   };
-  frame.addEventListener("load", () => {
+  const onLoad = () => {
     tellWorld();
     // wait one frame so the page has painted, then let it fade in
     requestAnimationFrame(() => requestAnimationFrame(() => { frame.style.transition = ""; frame.style.opacity = 1; }));
-  });
+  };
+  frame.addEventListener("load", onLoad);
   addEventListener("hashchange", route);
   route();
   // for checking: what the cosmos is doing right now (sound, heartbeat, which page)
-  window.kosmosState = () => ({ page: current?.id, panel: !panel.hidden, ton: on, heart: heartWant, heartGain: heart ? +heart.g.gain.value.toFixed(3) : 0, voice: voice?.id || null, frame: frame.getAttribute("src") });
+  window.kosmosState = () => ({ page: current?.id, panel: !panel.hidden, ton: on, level: +level.toFixed(3), duck, heart: heartWant, heartGain: heart ? +heart.g.gain.value.toFixed(3) : 0, voice: voice?.id || null, piano: piano?.n || null, frame: frame.getAttribute("src") });
 })();
